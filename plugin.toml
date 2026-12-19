@@ -1,0 +1,9 @@
+id = "rune-guion"
+name = "Guion editable"
+version = "0.5.4"
+contract = "1.15"
+entry = "init.js"
+
+[[stores]]
+name = "scripts"
+scope = "session"
