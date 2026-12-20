@@ -95,7 +95,8 @@ actions=[dict(t=.5,type="tap",key="part-2"),dict(t=.65,type="tap",key="part-2"),
 saved=run("submit",tree,actions,2.5)
 assert "part-2" in saved["keys"] and "body-2" not in saved["keys"]
 assert any(t.endswith("EDITADO") for t in saved["texts"])
-print("OK Ctrl+Enter")
+assert saved["keys"]["sync"]["label"]=="Sin confirmar · reintentar"
+print("OK Ctrl+Enter and offline retry")
 
 f["messages"][s][1]["content"][0]["text"]="Prueba\n\n<!-- guion\n## PROBLEMA\n\nAbrís ChatGPT, escribís un prompt, copiás la respuesta y la pegás en otra aplicación.\n\nY repetís ese proceso todos los días.\n-->"
 write(root/"fixture.json",json.dumps(f))
@@ -107,3 +108,13 @@ y=next_y("short",[])
 assert next_y("focus",clicks)==y
 assert next_y("newline",clicks+[dict(t=1,type="key",name="Enter"),dict(t=1.25,type="type",text="Hola")])==y+17.5
 print("OK single line + Enter")
+
+down=dict(t=1.4,type="key",name="ArrowDown")
+up=dict(t=1.7,type="key",name="ArrowUp")
+nav=run("down",tree,actions[:3]+[down,dict(t=1.8,type="type",text="X")],2.3)
+assert "body-4" in nav["keys"] and any(t.endswith("EDITADO") for t in nav["texts"]) and any(t.endswith("X") for t in nav["texts"])
+back=run("up",tree,clicks+[down,up,dict(up,t=2.0)],2.5)
+assert "body-2" in back["keys"],back["texts"]
+multi=run("multi",tree,clicks+[dict(t=1,type="key",name="Enter"),dict(t=1.2,type="type",text="Hola"),up],2.2)
+assert "body-2" in multi["keys"]
+print("OK paragraph navigation")
