@@ -4,28 +4,81 @@ module.exports=plugin.defineWindow(ctx=>{
   const drafts=get("Store").SessionValue("scripts",[]);
   const editor=ctx.CreateEditor(""), redraw=ctx.CreateSignal();
   let active=null, expanded=null;
-  const layout=get("Layout");
+  const layout=get("Layout"), system=get("System");
   function current(d){
     const s=sessions.Routed();
     return s && s.id===d.id && s.serverId===d.server && get("Servers").Current()===d.server;
   }
-  function read(d){
+  const same=(r,d)=>r.mid===d.mid && r.original===d.original;
+  const legacy=(r,d)=>!r.mid && r.original===d.original;
+  function saved(d){
     const rows=drafts.Get(d.id);
-    const exact=rows.find(r=>r.mid===d.mid && r.original===d.original);
-    const legacy=rows.find(r=>!r.mid && r.original===d.original);
-    return exact?.text ?? legacy?.text ?? d.original;
+    return rows.find(r=>same(r,d)) ?? rows.find(r=>legacy(r,d));
+  }
+  const read=d=>saved(d)?.text ?? d.original;
+  // The last row is always the last guion touched in the session. `sent` is the text the agent has.
+  function save(d,patch){
+    const rows=drafts.Get(d.id), old=rows.find(r=>same(r,d));
+    const next={...old,original:d.original,mid:d.mid,text:read(d),...patch};
+    const rest=rows.filter(r=>r!==old);
+    if(next.text!==d.original || next.sent!==undefined || rest.some(r=>legacy(r,d))) rest.push(next);
+    drafts.Set(d.id,rest);
   }
   // Send only committed changes to the same server and session. No automatic model run.
   const transfers=new Map(), latestSent=new Map();
   const scope=d=>JSON.stringify([d.server,d.id,d.directory]);
   const keyOf=d=>JSON.stringify([scope(d),d.mid]);
+  const SENDING="Enviando…", SENT="Enviado al agente", FAILED="Sin confirmar · reintentar", DRAFT="Borrador local";
   const states=new Map();
+  function statusOf(d){
+    const state=states.get(keyOf(d));
+    if(state) return state;
+    const r=saved(d);
+    if(!r) return "";
+    if(r.sent===r.text) return SENT;
+    return r.text!==d.original || r.sent!==undefined?DRAFT:"";
+  }
+  function touched(d){
+    states.delete(keyOf(d));
+    latestSent.delete(scope(d));
+  }
+  // Whole versions of a guion, so a finished edit can be taken back; the field undoes its own typing.
+  const past=new Map();
+  function history(d){
+    const key=keyOf(d);
+    if(!past.has(key)) past.set(key,{undo:[],redo:[]});
+    return past.get(key);
+  }
+  function remember(d,text){
+    const h=history(d);
+    h.undo.push(text);
+    if(h.undo.length>50) h.undo.shift();
+    h.redo=[];
+  }
+  const canUndo=d=>history(d).undo.length>0 || read(d)!==d.original;
+  function step(d,back){
+    if(!current(d) || active?.error) return;
+    if(active) close();
+    const h=history(d), now=read(d);
+    if(back && !canUndo(d) || !back && !h.redo.length) return;
+    const [from,to]=back?[h.undo,h.redo]:[h.redo,h.undo];
+    try{ save(d,{text:from.at(-1) ?? d.original}); }catch(_){
+      get("Toast")?.Error("No se pudo guardar el guion","El guion quedó como estaba.");
+      return;
+    }
+    from.pop();to.push(now);
+    touched(d);publish(d);redraw.Fire();
+  }
+  function lost(text){
+    system.CopyText(text);
+    get("Toast")?.Error("No se pudo guardar el guion","Tu versión quedó copiada en el portapapeles.");
+  }
   function publish(d){
     if(!current(d) || sessions.Routed().directory!==d.directory || !d.directory || !/^ses_[\w-]+$/.test(d.id) || d.error) return;
-    if(states.get(keyOf(d))==="Enviando…") return;
-    const job={server:d.server,id:d.id,mid:d.mid,directory:d.directory,text:read(d)};
+    if([SENDING,SENT].includes(statusOf(d))) return;
+    const job={server:d.server,id:d.id,mid:d.mid,original:d.original,directory:d.directory,text:read(d)};
     const key=scope(job);
-    states.set(keyOf(job),"Enviando…");
+    states.set(keyOf(job),SENDING);
     const queue=transfers.get(key);
     if(queue){
       const old=queue.findIndex(x=>x.mid===job.mid);
@@ -55,8 +108,12 @@ module.exports=plugin.defineWindow(ctx=>{
       }catch(_){ /* Keep the local draft and offer explicit retry. */ }
       if(ok) latestSent.set(key,job);
       else latestSent.delete(key);
-      if(!queue.some(x=>x.mid===job.mid) && states.get(keyOf(job))==="Enviando…")
-        states.set(keyOf(job),ok?"Enviado al agente":"Sin confirmar · reintentar");
+      let kept=false;
+      if(ok && get("Servers").Current()===job.server) try{ save(job,{sent:job.text});kept=true; }catch(_){ /* Only the label is lost on restart. */ }
+      if(!queue.some(x=>x.mid===job.mid) && states.get(keyOf(job))===SENDING){
+        if(kept) states.delete(keyOf(job));
+        else states.set(keyOf(job),ok?SENT:FAILED);
+      }
       redraw.Fire();
     }
     transfers.delete(key);
@@ -71,32 +128,41 @@ module.exports=plugin.defineWindow(ctx=>{
       const d={server:s.serverId,id:s.id,directory:s.directory};
       if(!current(d) || get("Servers").List().some(x=>x.key!==d.server && sessions.Get(d.id,x.key)))
         throw Error("Origen ambiguo");
-      const job=latestSent.get(scope(d));
-      if(!job || transfers.has(scope(d)) || states.get(keyOf(job))!=="Enviado al agente") return {available:false};
+      const row=drafts.Get(d.id).at(-1);
+      const job=latestSent.get(scope(d)) ?? (row?.mid && row.sent===row.text?row:null);
+      if(!job || transfers.has(scope(d))) return {available:false};
       return {available:true,message:job.mid,guion:job.text};
     }
   });
   function close(){
     const d=active;
     active=null;
-    if(d?.dirty && !d.error) publish(d);
+    if(d?.error) lost(d.unsaved);
+    else if(d?.dirty){
+      if(d.last!==d.start) remember(d,d.start);
+      // Another window saved after the last keystroke: keep this version one undo away.
+      if(get("Servers").Current()===d.server && read(d)!==d.last) remember(d,d.last);
+      publish(d);
+    }
     editor.Blur();redraw.Fire();}
   sessions.RoutedChanged.Connect(()=>{expanded=null;tap=null;close();});
   editor.Changed.Connect(part=>{
     const d=active;
     if(!d || !current(d)) return;
     const text=d.before+part+d.after;
-    if(text===d.last) return;
+    if(text===d.last){
+      if(d.error){ d.error=false;redraw.Fire(); }
+      return;
+    }
     try {
-      if(read(d)!==d.last) throw Error("Conflicto");
-      const rows=drafts.Get(d.id).filter(r=>r.original!==d.original || r.mid!==d.mid);
-      if(text!==d.original || rows.some(r=>!r.mid && r.original===d.original)) rows.push({original:d.original,mid:d.mid,text});
-      drafts.Set(d.id,rows);
+      // Another window changed this guion meanwhile: the edit in hand wins, the other stays in undo.
+      const found=read(d);
+      if(found!==d.last) remember(d,found);
+      save(d,{text});
       if(read(d)!==text) throw Error("Sin guardar");
       d.last=text; d.error=false; d.dirty=true;
-      states.set(keyOf(d),"Borrador local");
-      latestSent.delete(scope(d));
-    } catch(_){ d.error=true; }
+      touched(d);
+    } catch(_){ d.error=true; d.unsaved=text; }
     redraw.Fire();
   });
   ctx.AddCommand({id:"guion",title:"Pedir guion editable",slash:{name:"guion"},run(){
@@ -111,6 +177,29 @@ module.exports=plugin.defineWindow(ctx=>{
     if(article && article[1].trim()) return article[1];
     const m=/(?:^|\n)\x60{3}guion[ \t]*\r?\n([\s\S]*?)\r?\n\x60{3}[ \t]*(?:\r?\n|$)/i.exec(t.text);
     if(m && m[1].trim()) return m[1];
+  }
+  // A finished turn does not change, so its text is searched once and not on every redraw.
+  const scripts=new Map();
+  function scriptOf(p){
+    if(p.completed===false) return null;
+    const key=[p.sessionId,p.messageId,p.steps,p.outputTokens].join("|");
+    if(scripts.has(key)) return scripts.get(key);
+    const turn=timeline.Turns(p.sessionId).find(t=>t.messageId===p.messageId);
+    const found=extract(turn) ?? null;
+    if(turn?.completed){
+      if(scripts.size>=500) scripts.clear();
+      scripts.set(key,found);
+    }
+    return found;
+  }
+  // What is said on camera: no headings, stage directions in brackets or Markdown marks.
+  const WORDS_PER_MINUTE=160;
+  function spoken(text){
+    const words=text.replace(/^#{1,6} .*$/gm," ")
+      .replace(/^(HOOK|PROBLEMA|INSIGHT \/ SOLUCIÓN|SOLUCIÓN|PRUEBA SOCIAL|CTA|DESARROLLO|CIERRE)[ \t]*$/gm," ")
+      .replace(/\[[^\]]*\]/g," ").match(/[\p{L}\p{N}]+(?:['’.,-][\p{L}\p{N}]+)*/gu)?.length ?? 0;
+    const seconds=Math.round(words*60/WORDS_PER_MINUTE);
+    return words+(words===1?" palabra · ":" palabras · ")+Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
   }
   function markdown(text){
     return text.replace(/^(HOOK|PROBLEMA|INSIGHT \/ SOLUCIÓN|SOLUCIÓN|PRUEBA SOCIAL|CTA|DESARROLLO|CIERRE)[ \t]*$/gm,"## $1");
@@ -129,7 +218,7 @@ module.exports=plugin.defineWindow(ctx=>{
     if(index<0 || index>=parts.length) return;
     const prefix=/^#{1,6} +/.exec(parts[index])?.[0] || "";
     editor.SetText(parts[index].slice(prefix.length));
-    const state={...d,dirty:false,index,last,parts,before:parts.slice(0,index).join("")+prefix,after:parts.slice(index+1).join("")};
+    const state={...d,dirty:false,index,last,start:last,parts,before:parts.slice(0,index).join("")+prefix,after:parts.slice(index+1).join("")};
     active=state;
     redraw.Fire();
     task.defer(()=>{if(active===state && current(d)) editor.Focus();});
@@ -160,7 +249,7 @@ module.exports=plugin.defineWindow(ctx=>{
   });
   function press(d,i){
     if(!current(d)) return;
-    const now=get("System").Now();
+    const now=system.Now();
     if(tap && tap.side===d.side && tap.mid===d.mid && tap.id===d.id && tap.server===d.server && tap.i===i && now-tap.at<=500){
       tap=null;begin(d,i);
     }else tap={side:d.side,mid:d.mid,id:d.id,server:d.server,i,at:now};
@@ -174,42 +263,55 @@ module.exports=plugin.defineWindow(ctx=>{
   ctx.AddSlot({id:"article",at:"session.message.footer",render(_,p){
     const s=sessions.Routed();
     if(!s || p.sessionId!==s.id || !p.messageId) return null;
-    const original=extract(timeline.Turns(s.id).find(t=>t.messageId===p.messageId));
+    const original=scriptOf(p);
     if(!original) return null;
     const d={server:s.serverId,id:s.id,directory:s.directory,mid:p.messageId,original};
     if(!current(d)) return null;
-    return article({...d,side:false},_.dark);
+    return drawn(_,{...d,side:false});
   }});
   ctx.AddPanel({id:"reader",title:"Guion",icon:"guion-document",launcher:false,transient:true,width:760,
-    onClose(){if(active?.side && !active.error) close();expanded=null;},
+    onClose(){if(active?.side) close();expanded=null;},
     render(view,p){
       if(!expanded || p.sessionId!==expanded.id || !current(expanded)) return ui.text("Abrí un guion desde el chat.");
       return ui.col({w:p.width,h:p.height,pad:16,gap:12},[
         toolbar(expanded),
-        ui.col({key:"reading",w:"full",grow:1,scrollY:true},[article(expanded,view.dark)])
+        ui.col({key:"reading",w:"full",grow:1,scrollY:true},[drawn(view,expanded)])
       ]);
     }
   });
+  function drawn(view,d){
+    const editing=active && active.mid===d.mid && active.side===d.side;
+    const version=[redraw.Version(),drafts.Version(),editing?editor.Version():"",view.dark].join("|");
+    return view.Memo((d.side?"reader-":"guion-")+d.mid,version,()=>article(d,view.dark));
+  }
   function toolbar(d){
-    const status=states.get(keyOf(d)) || (read(d)!==d.original?"Borrador local":"");
+    const status=statusOf(d);
     const key=d.side?"reader-":"";
     const label=d.side?"Volver al chat":"Ampliar guion";
-    return ui.row({w:"full",justify:"between",align:"center"},[
-      ui.iconButton({key:key+"copy",icon:"guion-copy",label:"Copiar guion",help:"Copiar guion",onPress(){
-        if(current(d)) get("System").CopyText(read(d));
-      }}),
-      ...(status?[status==="Sin confirmar · reintentar" || status==="Borrador local" ?
-        ui.button({key:key+"sync",variant:"ghost",text:status,help:"Enviar al agente de este chat",onPress(){if(current(d) && !active?.error && states.get(keyOf(d))!=="Enviado al agente") publish(d);}}):
-        ui.text(status,{size:11,color:"text-weak"})]:[]),
-      ui.iconButton({key:key+"expand",icon:d.side?"guion-collapse":"guion-expand",label,help:label,onPress(){
-        if(!current(d) || active?.error) return;
-        if(d.side) layout.ClosePanel("reader",{sessionId:d.id});
-        else {
-          expanded={...d,side:true};
-          layout.OpenPanel("reader",{sessionId:d.id});
-          redraw.Fire();
-        }
-      }})
+    const free=()=>current(d) && !active?.error;
+    return ui.row({w:"full",justify:"between",align:"center",gap:8},[
+      ui.text(spoken(read(d)),{size:11,color:"text-weak",truncate:true}),
+      ui.row({gap:2,align:"center"},[
+        ...(status===FAILED || status===DRAFT?[
+          ui.button({key:key+"sync",variant:"ghost",text:status,help:"Enviar al agente de este chat",onPress(){if(free()) publish(d);}})
+        ]:status?[ui.text(status,{size:11,color:"text-weak"})]:[]),
+        ui.iconButton({key:key+"undo",icon:"guion-undo",label:"Deshacer",help:history(d).undo.length?"Volver a la versión anterior":"Volver al guion original",
+          disabled:!canUndo(d),onPress:()=>step(d,true)}),
+        ui.iconButton({key:key+"redo",icon:"guion-redo",label:"Rehacer",help:"Rehacer el último cambio",
+          disabled:!history(d).redo.length,onPress:()=>step(d,false)}),
+        ui.iconButton({key:key+"copy",icon:"guion-copy",label:"Copiar guion",help:"Copiar guion",onPress(){
+          if(current(d)) system.CopyText(read(d));
+        }}),
+        ui.iconButton({key:key+"expand",icon:d.side?"guion-collapse":"guion-expand",label,help:label,onPress(){
+          if(!free()) return;
+          if(d.side) layout.ClosePanel("reader",{sessionId:d.id});
+          else {
+            expanded={...d,side:true};
+            layout.OpenPanel("reader",{sessionId:d.id});
+            redraw.Fire();
+          }
+        }})
+      ])
     ]);
   }
   // Match the native multiline field metrics, including tracking for line breaks.
@@ -247,7 +349,7 @@ module.exports=plugin.defineWindow(ctx=>{
         ]));
       }
     }
-    if(a?.error) children.push(ui.text("Sin guardar · copiá el párrafo antes de salir"));
+    if(a?.error) children.push(ui.text("No se pudo guardar. Al salir, tu versión queda copiada en el portapapeles.",{size:12,color:"status-danger"}));
     return ui.col(d.side?{w:"full",gap:4,pad:8}:{
       w:"full",gap:2,px:12,pt:10,pb:12,radius:18,
       fill:dark?"#252525":"#f7f7f7",border:dark?"#414141":"#dedede"

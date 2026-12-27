@@ -1,6 +1,6 @@
 id = "rune-guion"
 name = "Guion editable"
-version = "0.6.1"
+version = "0.7.1"
 contract = "1.15"
 capabilities = ["server-write"]
 entry = "init.js"
